@@ -55,7 +55,7 @@ float dotTex(vec2 P, vec2 pivot, float angle, float freqDensity){
 }
 
 void zoneColorsAt(vec2 P, vec2 circleCenter, vec2 squareCenter, out vec3 colA, out vec3 colB){
-    float baseFreq = 0.14;
+    float baseFreq = 0.0467;
 
     // ---- white/RGB zone: paper white, black under-clones (once, behind), then 3 colors (screen, front) ----
     {
@@ -167,7 +167,7 @@ const uDotTex = gl.getUniformLocation(prog, "uDotTex");
 // ---------- pre-bake the reticula dot as a texture (rendered once, sampled/rotated every frame) ----------
 {
   const TILE = 256;
-  const dotRadius = 0.28; // fraction of tile, matches previous analytic radius
+  const dotRadius = 0.32; // fraction of tile
   const tileCanvas = document.createElement("canvas");
   tileCanvas.width = TILE; tileCanvas.height = TILE;
   const tctx = tileCanvas.getContext("2d");
@@ -239,15 +239,28 @@ window.addEventListener("resize", ()=>{
 });
 resize();
 
-// ---------- audio: 3 tones per zone (mirrors Screen Trance's pan/pitch technique, per-layer) ----------
-// index1 of each zone (G / M) shares the reference speed (ALL_VEL_MULT=1.00) — stays as the anchor
-// tone. indices 0/2 (the ones that actually desync, MULT 1.02/0.98) get pitch+pan modulation
-// tied to their own angle, so they audibly drift apart from the anchor as the layers desync.
+// ---------- audio: 3-note chord per zone, per-layer ----------
+// Each channel has a fixed, distinct chord tone (root/third/fifth — never repeats).
+// When a channel's own angle is near 0 (mod 2π, i.e. "synced"), it plays its chord tone.
+// As it rotates away from 0 ("desyncs"), its pitch converges toward the zone's root note —
+// three voices drawing together into a beating near-unison, then separating back into
+// the chord as each channel's angle cycles back around. CMY (square) sits an octave below
+// RGB (circle).
 let audioCtx = null, audioMaster = null, audioBuilt = false;
 const audioOscs = []; // 6 entries, same index convention as angles[]
-const BASE_FREQS = [600,600,600, 500,500,500]; // RGB triad starts at 600Hz, CMY triad at 500Hz
-const PITCH_DEPTH = 40;
+const RGB_ROOT = 261.63; // C4
+const RGB_SEMITONES = [0, 5, 7]; // Csus4: root, perfect fourth, perfect fifth (no third)
+const CMY_ROOT = 146.83; // D3 — below the circle's register
+const CMY_SEMITONES = [0, 5, 7]; // Dsus4: root, perfect fourth, perfect fifth (no third)
+function noteFreq(root, semitones){ return root * Math.pow(2, semitones/12); }
+
+const CHORD_FREQS = [
+  noteFreq(RGB_ROOT, RGB_SEMITONES[0]), noteFreq(RGB_ROOT, RGB_SEMITONES[1]), noteFreq(RGB_ROOT, RGB_SEMITONES[2]),
+  noteFreq(CMY_ROOT, CMY_SEMITONES[0]), noteFreq(CMY_ROOT, CMY_SEMITONES[1]), noteFreq(CMY_ROOT, CMY_SEMITONES[2]),
+];
+const UNISON_FREQS = [RGB_ROOT,RGB_ROOT,RGB_ROOT, CMY_ROOT,CMY_ROOT,CMY_ROOT];
 const PAN_DEPTH = 0.9;
+const GIRO_DEPTH = 8; // Hz — the continuous per-layer pitch wobble tied to each layer's own angle
 
 function buildAudioGraph(){
   if (audioBuilt) return;
@@ -261,7 +274,7 @@ function buildAudioGraph(){
   for (let i=0;i<6;i++){
     const osc = audioCtx.createOscillator();
     osc.type = "sine";
-    osc.frequency.value = BASE_FREQS[i];
+    osc.frequency.value = CHORD_FREQS[i];
 
     const gainNode = audioCtx.createGain();
     gainNode.gain.value = 0.22;
@@ -278,18 +291,32 @@ function buildAudioGraph(){
     panner.connect(master);
     osc.start();
 
-    audioOscs.push({ osc, panner, pauseGain, baseFreq: BASE_FREQS[i] });
+    audioOscs.push({ osc, panner, pauseGain, chordFreq: CHORD_FREQS[i], unisonFreq: UNISON_FREQS[i] });
   }
+}
+
+function angleDiff(a,b){
+  return Math.atan2(Math.sin(a-b), Math.cos(a-b)); // wrapped to [-π,π]
 }
 
 function updateAudio(){
   if (!audioBuilt || !audioCtx) return;
   const t = audioCtx.currentTime;
+
+  // one shared "how aligned are the 3 layers with each other" factor per zone —
+  // 1 = perfectly aligned (chord), 0 = maximally spread apart (all converge to the same unison note)
+  const spreadRGB = (Math.abs(angleDiff(angles[0],angles[1])) + Math.abs(angleDiff(angles[2],angles[1]))) / 2;
+  const spreadCMY = (Math.abs(angleDiff(angles[3],angles[4])) + Math.abs(angleDiff(angles[5],angles[4]))) / 2;
+  const syncRGB = (Math.cos(spreadRGB)+1)/2;
+  const syncCMY = (Math.cos(spreadCMY)+1)/2;
+
   for (let i=0;i<6;i++){
     const o = audioOscs[i];
-    const pitch = Math.sin(angles[i]) * PITCH_DEPTH;
+    const sync = i<3 ? syncRGB : syncCMY;
+    const center = o.unisonFreq + sync*(o.chordFreq - o.unisonFreq);
+    const giro = Math.sin(angles[i]) * GIRO_DEPTH;
     const pan = Math.cos(angles[i]) * PAN_DEPTH;
-    o.osc.frequency.setTargetAtTime(o.baseFreq + pitch, t, 0.008);
+    o.osc.frequency.setTargetAtTime(center + giro, t, 0.02);
     o.panner.pan.setTargetAtTime(pan, t, 0.008);
   }
 }
